@@ -1,0 +1,98 @@
+// app/scenes/laurel/laurel-badge.tsx
+
+"use client";
+
+import { useLayoutEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
+import { BOX, LEFT, RIGHT, settle, stemArc } from "./laurel";
+import styles from "./laurel-badge.module.css";
+
+/**
+ * The arcs and their leaves are one small picture painted in pixels: it is drawn as shapes, then every pixel is made
+ * fully on or fully off (no soft edges), and the picture is shown `pixel` times its size. A loose leaf goes by dither:
+ * fewer and fewer of its pixels, in a fixed pattern. The words are ordinary smooth type, laid over the picture.
+ * The picture is painted white and shown as the difference from what is behind it: white on the black block, black on
+ * the pale one, and black again where a leaf has fallen out of the block onto a white page.
+ *
+ * The other look, "plant", is the same arcs as a real sprig: smooth, green leaves with a midrib and a darker half,
+ * each a slightly different green, on a green stem; a loose leaf fades out instead of dithering.
+ */
+const INK = [255, 255, 255];
+const DITHER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/** The layout, in em (1em = 16px times `size`): arc height, gap to the words, the block's edge beside and above the arcs, room under the block for falling leaves. */
+const EM = { arc: 4.2, gap: 2.5, side: 1.5, top: .9, fall: 7 };
+/** Falling was tuned on arcs 7em tall: a smaller arc's leaves still swing and fall as far on the page. */
+const FAR = 7 / EM.arc;
+
+/** The stem takes this long to draw (seconds) after a short wait; a leaf starts as the stem reaches it. */
+const GROW = .8, START = .05;
+
+/** The wind: how hard a leaf springs back, how soon it rests, how much a passing pointer turns it, and how far it may turn (degrees). */
+const WIND = { hold: 105, rest: 9, push: 46, reach: 13, most: 34 };
+/** A touch: the pointer this near a leaf's midline (arc units, plus a share of its length) makes it let go, once it has been out this long (ms). */
+const TOUCH = { near: 1.2, share: .22, grown: 600 };
+const SWAY = { hold: 55, rest: 7, push: 3.2, reach: 30, most: 6 };
+/**
+ * A falling leaf: how far it swings side to side (arc units), how fast it swings (radians a second), how fast it
+ * comes down once it has let go (units a second), how long it is seen (seconds), and when a new leaf grows in its place (ms).
+ */
+const FALL = { swing: [9, 14], rate: [4.3, 5.3], speed: [36, 46], life: [2.1, 2.6], again: 1300 };
+/** Left alone, a leaf lets go every so often (ms, least and most), the first one this long after the badge shows. */
+const SHED = { first: 2200, every: [1400, 2500] };
+
+const BOUGHS = [LEFT, RIGHT], HALF = LEFT.leaves.length, COUNT = HALF * 2, RAD = Math.PI / 180;
+const leafOf = (index: number) => BOUGHS[index < HALF ? 0 : 1].leaves[index % HALF];
+const ease = (t: number) => (t <= 0 ? 0 : t >= 1 ? 1 : t < .5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
+
+type Falling = { start: number; x: number; y: number; angle: number; flat: number; swing: number; rate: number; phase: number; drift: number; speed: number; life: number };
+
+/**
+ * A block badge, black or pale: "Featured on UI Library" in smooth type between two laurel arcs in fine pixel art.
+ * Shown, each arc draws from its foot and its leaves unfurl as the stem reaches them; then, now and again, a leaf lets
+ * go and drifts down, and a new one grows in its place (a loose leaf falls out of the block and turns black on the
+ * page). A pointer brushing past ruffles the leaves, and each leaf it touches lets go, one at a time, and grows back
+ * a moment later. `size` scales it and `pixel` is how many screen px one painted pixel is; left out, they are read from
+ * --laurel-size and --laurel-pixel where the badge stands (so a page can size it with CSS), else 1. `fps` is how many
+ * drawings a second. It draws only while something moves and while it is on screen.
+ */
+export function LaurelBadge({ kicker = "Featured on", name = "UI Library", calm = false, tone = "black", look = "pixel", seed: first = 11, size, pixel, fps = 60 }: { kicker?: string; name?: string; calm?: boolean; tone?: "black" | "white"; look?: "pixel" | "plant"; seed?: number; size?: number; pixel?: number; fps?: number }) {
+  const root = useRef<HTMLDivElement>(null), picture = useRef<HTMLCanvasElement>(null), words = useRef<HTMLSpanElement>(null);
+  const [open, setOpen] = useState(false);
+  // Sized by CSS, a change of the page's width may change the size: the badge is then set up again.
+  const [sized, setSized] = useState("");
+
+  useLayoutEffect(() => {
+    const badge = root.current, shown = picture.current, type = words.current, work = document.createElement("canvas");
+    const pen = shown?.getContext("2d"), ink = work.getContext("2d", { willReadFrequently: true });
+    if (!badge || !shown || !type || !pen || !ink) return;
+    const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // The plant look is painted smooth, at the screen's own sharpness, not in pixels.
+    const given = () => { const style = getComputedStyle(badge); return [size ?? (parseFloat(style.getPropertyValue("--laurel-size")) || 1), pixel ?? (parseFloat(style.getPropertyValue("--laurel-pixel")) || 1)]; };
+    const [scale, coarse] = given(), sharp = Math.min(3, Math.max(1, Math.round(devicePixelRatio)));
+    // A painted pixel is a whole number of the screen's own pixels, never less than one.
+    const plant = look === "plant", grain = plant ? 1 / sharp : Math.max(1, Math.round(coarse * sharp)) / sharp;
+    const em = 16 * scale / grain, unit = EM.arc * em / BOX.h;
+    const greens = Array.from({ length: COUNT }, (_, index) => {
+      const lift = ((index * 37) % 11) / 10 - .5;
+      return { foot: `hsl(${132 + lift * 10} 48% ${29 + lift * 6}%)`, tip: `hsl(${106 + lift * 14} 52% ${50 + lift * 9}%)` };
+    });
+    const blades = BOUGHS.flatMap(part => part.leaves.map(leaf => new Path2D(leaf.d)));
+
+    /** Where everything sits, in painted pixels: found from how wide the words are, and found again once the font is in. */
+    let left = [0, 0], top = 0;
+    const fit = () => {
+      const wordsWide = Math.ceil(type.offsetWidth / grain);
+      const arc = Math.round(BOX.w * unit), side = Math.round(EM.side * em), gap = Math.round(EM.gap * em);
+      top = Math.round(EM.top * em);
+      const wide = side * 2 + arc * 2 + gap * 2 + wordsWide, tall = top * 2 + Math.round(BOX.h * unit), full = tall + Math.round(EM.fall * em);
+      left = [side, side + arc + gap * 2 + wordsWide];
+      for (const canvas of [work, shown]) { canvas.width = wide; canvas.height = full; }
+      shown.style.width = `${wide * grain}px`; shown.style.height = `${full * grain}px`;
+      badge.style.width = `${wide * grain}px`; badge.style.height = `${tall * grain}px`;
+    };
+    fit();
+
+    const born = still ? -1e7 : performance.now();
+    const since = new Float64Array(COUNT).map((_, index) => born + (START + leafOf(index).at * GROW * .86) * 1000);
+    const tu
